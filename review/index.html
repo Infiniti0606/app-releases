@@ -58,6 +58,12 @@
   .switch { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
   .switch button { border: 0; border-radius: 0; }
   .switch .on { background: var(--accent); color: var(--on-accent); }
+  /* Follow-ups: Original, Round 2, Round 3... above the video. */
+  .rounds { flex-wrap: wrap; }
+  .rounds button { white-space: nowrap; }
+  .rounds .new { font-size: 11px; font-weight: 700; margin-left: 4px; padding: 0 5px; border-radius: 999px; background: #2f9e44; color: #fff; }
+  .roundnote { margin: 6px 0 0; font-size: 13px; color: var(--muted); }
+  .seefix { margin-top: 4px; font-size: 12px; padding: 2px 10px; border-radius: 999px; border-color: #2f9e44; color: #2f9e44; background: transparent; }
   .tools { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
   .tools .tool { min-width: 40px; padding: 6px 10px; }
   .tools .tool.on { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
@@ -311,6 +317,7 @@
         <div class="switch" id="modeSwitch" hidden>
           <button id="modeSteps">🖼 Steps</button><button id="modeVideo">▶ Video</button>
         </div>
+        <div class="switch rounds" id="roundSwitch" role="group" aria-label="Which video" hidden></div>
         <p class="hint" id="howTo">Click anywhere on the picture to leave a comment.</p>
       </div>
       <div class="toolwrap"><div class="tools" id="tools" role="toolbar" aria-label="Markup tools"></div><div class="palette" id="palette" hidden></div></div>
@@ -511,10 +518,18 @@
   let selectedComment = null  // a comment picked in the list: its drawing is shown
   let replyingTo = null
   let videoEl = null
+  let roundId = null          // the follow-up being watched (its id), or null for the original video
 
   const entries = () => content.entries
   const entry = () => entries()[index]
-  const hasVideo = () => !!content.video
+  // Follow-ups: short videos of the changes, added after the review as Round 2, Round 3... (the original is Round 1).
+  const rounds = () => Array.isArray(content.rounds) ? content.rounds : []
+  const roundById = (id) => rounds().find((r) => r.id === id) || null
+  /** The video being shown: the original, or the follow-up picked. */
+  const currentVideo = () => (roundId && roundById(roundId)) || content.video || rounds()[0] || null
+  /** Whether a video comment is on the video being shown. */
+  const onThisVideo = (t) => t.kind === 'video' && (t.round || null) === (currentVideo() && currentVideo() !== content.video ? currentVideo().id : null)
+  const hasVideo = () => !!content.video || rounds().length > 0
   const hasSteps = () => entries().length > 0
   const unsaved = () => marks.length > 0 || $('bubbleText').value.trim() !== '' || $('text').value.trim() !== '' || ($('suggestOn').checked && $('suggestion').value.trim() !== '')
   let afterName = null        // what to do once the name is given (posting, when it was asked for then)
@@ -536,6 +551,17 @@
       $('notice').hidden = false
       $('notice').className = 'banner'
       $('notice').textContent = `✎ ${content.from} updated this guide with changes on ${new Date(content.updatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}. Earlier comments are kept below.`
+    }
+    const latestRound = rounds()[rounds().length - 1]
+    if (latestRound) {
+      // Newest news first: a follow-up beats "updated with changes".
+      $('notice').hidden = false
+      $('notice').className = 'banner'
+      const fixes = (latestRound.fixes || []).length
+      $('notice').innerHTML = `🎬 ${esc(content.from)} recorded <b>Round ${latestRound.number}</b>, a ${esc(clock(latestRound.durationMs))} video of the changes, on ${esc(new Date(latestRound.createdAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }))}` +
+        (fixes ? ` (it deals with ${fixes} comment${fixes === 1 ? '' : 's'}: look for 🎬 See the Fix)` : '') +
+        `. <button type="button" class="link" id="watchRound">Watch It</button>`
+      $('watchRound').onclick = () => showRound(latestRound.id, 0)
     }
     mode = hasSteps() ? 'steps' : 'video'
     $('loading').hidden = true
@@ -605,11 +631,16 @@
   }
   /** The step or video moment being looked at (where the bubble's comment goes). */
   function placeTarget() {
-    if (mode === 'video') return { kind: 'video', ms: Math.round((videoEl ? videoEl.currentTime : 0) * 1000) }
+    if (mode === 'video') {
+      const ms = Math.round((videoEl ? videoEl.currentTime : 0) * 1000)
+      const v = currentVideo()
+      return v && v !== content.video ? { kind: 'video', ms, round: v.id } : { kind: 'video', ms }
+    }
     return entry() ? { kind: 'step', entryId: entry().id } : { kind: 'guide' }
   }
   function targetName(t) {
     if (t.kind === 'guide') return 'the whole guide'
+    if (t.kind === 'video' && t.round) { const r = roundById(t.round); return r ? `round ${r.number} at ${clock(t.ms)}` : `a follow-up at ${clock(t.ms)}` }
     if (t.kind === 'video') return `the video at ${clock(t.ms)}`
     const e = entries().find((x) => x.id === t.entryId)
     return !e ? 'a step' : e.kind === 'note' ? 'a note' : `step ${e.number}`
@@ -719,8 +750,49 @@
     $('modeSteps').className = mode === 'steps' ? 'on' : ''
     $('modeVideo').className = mode === 'video' ? 'on' : ''
     renderFrame()
+    renderRounds()
     renderList()
     renderComposer()
+  }
+
+  /** Original, Round 2, Round 3...: which video to watch, shown when there are follow-ups. */
+  function renderRounds() {
+    const box = $('roundSwitch')
+    box.hidden = mode !== 'video' || rounds().length === 0
+    if (box.hidden) return
+    const shown = currentVideo()
+    const newest = rounds()[rounds().length - 1]
+    const list = [...(content.video ? [{ id: null, label: 'Original' }] : []), ...rounds().map((r) => ({ id: r.id, label: `Round ${r.number}`, r }))]
+    box.innerHTML = list.map((x) =>
+      `<button type="button" data-round="${esc(x.id || '')}" class="${(x.id ? roundById(x.id) === shown : shown === content.video) ? 'on' : ''}" title="${x.r ? esc(`${clock(x.r.durationMs)}, added ${when(x.r.createdAt)}${x.r.note ? `: ${x.r.note}` : ''}`) : 'The video you were first sent'}">` +
+      `${x.id ? '🎬' : '▶'} ${esc(x.label)}${x.r && x.r === newest && !seenRound(x.r.id) ? '<span class="new">New</span>' : ''}</button>`).join('')
+    box.querySelectorAll('button').forEach((b) => { b.onclick = () => showRound(b.dataset.round || null, 0) })
+    const note = shown && shown !== content.video && shown.note
+    $('caption').innerHTML = note ? `<p class="roundnote">🎬 ${esc(content.from)}: ${esc(note)}</p>` : ''
+  }
+
+  /** Which follow-ups this browser has opened, so the newest one shows "New" until it's watched. */
+  const seenRound = (id) => (store.get('review-rounds-seen') || '').split(',').includes(id)
+  function markRoundSeen(id) {
+    if (!id || seenRound(id)) return
+    store.set('review-rounds-seen', [...(store.get('review-rounds-seen') || '').split(',').filter(Boolean), id].slice(-50).join(','))
+  }
+
+  /** Shows a follow-up's video (or the original, with null), from `ms`. */
+  function showRound(id, ms) {
+    const want = id && roundById(id) ? id : null
+    const same = mode === 'video' && roundId === want && videoEl
+    if (!same && unsaved() && !confirm('Switch videos? Your marks and comment haven\'t been saved.')) return
+    if (!same) {
+      clearDraft()
+      mode = 'video'
+      roundId = want
+      markRoundSeen(want)
+      render()
+    }
+    const seek = () => { videoEl.pause(); videoEl.currentTime = ms / 1000 }
+    if (videoEl.readyState >= 1) seek()
+    else videoEl.addEventListener('loadedmetadata', seek, { once: true })
   }
 
   function renderFrame() {
@@ -736,7 +808,7 @@
       picture = document.createElement('div')
       picture.className = 'picture'
       videoEl = document.createElement('video')
-      videoEl.src = fileUrl(content.video.file)
+      videoEl.src = fileUrl(currentVideo().file)
       videoEl.controls = true
       videoEl.preload = 'metadata'
       videoEl.playsInline = true
@@ -914,7 +986,7 @@
     const box = $('blips')
     box.hidden = mode !== 'video' || !videoEl
     if (box.hidden) return
-    const total = (videoEl.duration && isFinite(videoEl.duration) ? videoEl.duration * 1000 : content.video.durationMs) || 1
+    const total = (videoEl.duration && isFinite(videoEl.duration) ? videoEl.duration * 1000 : currentVideo().durationMs) || 1
     const pct = (ms) => `${Math.min(100, Math.max(0, (ms / total) * 100))}%`
     const line = $('blipline')
     // Line the bar up with the video as it shows on screen (left and right edges), so a moment sits under the same place.
@@ -926,12 +998,12 @@
     }
     const now = videoEl.currentTime * 1000
     $('blipclock').textContent = `${clock(now)} / ${clock(total)}`
-    const top = comments.filter((c) => !c.parentId && c.kind !== 'done' && c.target.kind === 'video' && (showHidden || !isHidden(c) || c.id === selectedComment)).sort((a, b) => a.target.ms - b.target.ms)
+    const top = comments.filter((c) => !c.parentId && c.kind !== 'done' && onThisVideo(c.target) && (showHidden || !isHidden(c) || c.id === selectedComment)).sort((a, b) => a.target.ms - b.target.ms)
     const nums = numbers()
     $('blipNumbers').className = 'numbers' + (blipNumbers ? ' on' : '')
     $('blipNumbers').setAttribute('aria-pressed', String(blipNumbers))
     let html = `<div class="played" style="width:${pct(now)}"></div>`
-    for (const e of entries()) if (e.videoMs != null) html += `<div class="tick" style="left:${pct(e.videoMs)}"></div>`
+    if (currentVideo() === content.video) for (const e of entries()) if (e.videoMs != null) html += `<div class="tick" style="left:${pct(e.videoMs)}"></div>`
     // Comments close together share one dot (otherwise they'd sit on top of each other), labelled with how many.
     // "Close" is closer than a dot's width on screen, so no two dots ever cover each other.
     const near = Math.max(0.02, (blipNumbers ? 30 : 22) / (line.clientWidth || 600))
@@ -999,7 +1071,7 @@
   let scrub = null
   const scrubTo = (clientX) => {
     const r = $('blipline').getBoundingClientRect()
-    const total = (videoEl.duration && isFinite(videoEl.duration) ? videoEl.duration : content.video.durationMs / 1000) || 0
+    const total = (videoEl.duration && isFinite(videoEl.duration) ? videoEl.duration : currentVideo().durationMs / 1000) || 0
     videoEl.currentTime = Math.max(0, Math.min(1, (clientX - r.left) / r.width)) * total
     renderBlips()
   }
@@ -1394,7 +1466,7 @@
     if (marks.length || bubbleOpen()) discardMarks()
     closePeek()
     videoEl.pause()
-    const total = videoEl.duration && isFinite(videoEl.duration) ? videoEl.duration : (content.video.durationMs || 0) / 1000
+    const total = videoEl.duration && isFinite(videoEl.duration) ? videoEl.duration : (currentVideo().durationMs || 0) / 1000
     const by = (e.key === 'ArrowLeft' ? -1 : 1) * (e.shiftKey ? 1 : FRAME_S)
     videoEl.currentTime = Math.max(0, Math.min(total || Infinity, videoEl.currentTime + by))
   }, true)
@@ -1439,7 +1511,7 @@
       if (!c.shapes || !c.shapes.length || c.parentId) return false
       if (isHidden(c) && !showHidden && c.id !== selectedComment) return false
       if (mode === 'steps') return c.target.kind === 'step' && entry() && c.target.entryId === entry().id
-      return c.target.kind === 'video' && videoEl && Math.abs(c.target.ms - videoEl.currentTime * 1000) < 600
+      return onThisVideo(c.target) && videoEl && Math.abs(c.target.ms - videoEl.currentTime * 1000) < 600
     })
   }
 
@@ -1772,7 +1844,7 @@
   function order(c) {
     const t = c.target
     if (t.kind === 'guide') return -1
-    if (t.kind === 'video') return t.ms
+    if (t.kind === 'video') return t.round ? 1e13 + t.ms : t.ms
     const i = entries().findIndex((e) => e.id === t.entryId)
     const e = entries()[i]
     return e ? (e.videoMs != null ? e.videoMs : i) : 1e15
@@ -1825,6 +1897,15 @@
     }
   }
 
+  /** The follow-up that deals with a comment (the newest, if more than one), and where in it. */
+  function fixOf(commentId) {
+    for (const r of [...rounds()].reverse()) {
+      const f = (r.fixes || []).find((x) => x.commentId === commentId)
+      if (f) return { round: r, ms: f.ms }
+    }
+    return null
+  }
+
   function commentEl(c) {
     const div = document.createElement('div')
     div.className = 'comment' + (selectedComment === c.id ? ' on' : '') + (isHidden(c) ? ' muted' : '')
@@ -1835,9 +1916,12 @@
       `<span class="where" title="Show it">${esc(shortName(c.target))}${c.shapes && c.shapes.length ? ' ✎' : ''}</span></div>` +
       (c.text ? `<p>${esc(c.text)}</p>` : '') +
       (c.suggestion ? `<div class="suggest"><b>Suggested wording</b>${esc(c.suggestion)}</div>` : '') +
+      (fixOf(c.id) ? `<button class="seefix" type="button" title="Watch the follow-up video that deals with this">🎬 See the Fix (Round ${fixOf(c.id).round.number}, ${clock(fixOf(c.id).ms)})</button>` : '') +
       (replies.length ? `<div class="replies">${replies.map((r) => `<div class="comment${r.fromOwner ? ' owner' : ''}"><div class="meta"><span class="who">${esc(r.author)}${r.fromOwner ? ' <span class="badge">Guide author</span>' : ''}</span><span>${esc(when(r.createdAt))}</span>${deletable(r)}${thumbsHtml(r)}</div>${r.text ? `<p>${esc(r.text)}</p>` : ''}${picsHtml(r)}</div>`).join('')}</div>` : '') +
       `<div class="actions">${thumbsHtml(c)}<button class="link reply" type="button">Reply</button> · <button class="link hide" type="button" title="${isHidden(c) ? 'Show this comment again, for everyone' : 'Dealt with? Hide it for everyone, to keep the list tidy. Nothing is deleted.'}">${isHidden(c) ? 'Unhide' : 'Hide'}</button>${deletable(c)}</div>`
     div.querySelector('.where').onclick = () => goTo(c)
+    const fixButton = div.querySelector('.seefix')
+    if (fixButton) fixButton.onclick = (ev) => { ev.stopPropagation(); const f = fixOf(c.id); if (f) showRound(f.round.id, f.ms) }
     // The coloured number, or anywhere on the comment, goes there too (the same as its dot under the video), except
     // its own buttons, links and reply box. Not while selecting text to copy it.
     div.addEventListener('click', (ev) => {
@@ -1887,7 +1971,9 @@
       const i = entries().findIndex((e) => e.id === c.target.entryId)
       if (i >= 0) { mode = 'steps'; index = i; render() }
     } else if (c.target.kind === 'video' && hasVideo()) {
-      if (mode !== 'video') { mode = 'video'; render() }
+      // On a follow-up (or the original): show that video first.
+      const want = c.target.round && roundById(c.target.round) ? c.target.round : null
+      if (mode !== 'video' || roundId !== want) { mode = 'video'; roundId = want; markRoundSeen(want); render() }
       const seek = () => { videoEl.pause(); videoEl.currentTime = c.target.ms / 1000 }
       if (videoEl.readyState >= 1) seek()
       else videoEl.addEventListener('loadedmetadata', seek, { once: true })
@@ -1901,9 +1987,12 @@
 
   function showStep(i) {
     const e = entries()[i]
-    if (mode === 'video' && e.videoMs != null) {
+    if (mode === 'video' && e.videoMs != null && content.video) {
       index = i
-      videoEl.currentTime = e.videoMs / 1000
+      if (currentVideo() !== content.video) { roundId = null; render() }
+      const at = () => { videoEl.currentTime = e.videoMs / 1000 }
+      if (videoEl.readyState >= 1) at()
+      else videoEl.addEventListener('loadedmetadata', at, { once: true })
       renderList()
       return
     }
@@ -1927,7 +2016,7 @@
     mode = 'video'
     const ms = entry() && entry().videoMs
     render()
-    if (ms != null) videoEl.addEventListener('loadedmetadata', () => { videoEl.currentTime = ms / 1000 }, { once: true })
+    if (ms != null && currentVideo() === content.video) videoEl.addEventListener('loadedmetadata', () => { videoEl.currentTime = ms / 1000 }, { once: true })
   }
 
   // --- First-time walkthrough: three short steps, shown once per reviewer (this browser), skippable, reopened with ? ---
