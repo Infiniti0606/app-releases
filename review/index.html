@@ -373,9 +373,9 @@
 <dialog id="nameDialog">
   <form method="dialog" id="nameForm">
     <h2>Who's reviewing?</h2>
-    <p class="hint">Your name is shown with your comments. No account needed.</p>
+    <p class="hint">Your name is shown with your comments. No account needed, just your name and email.</p>
     <p><input type="text" id="nameInput" maxlength="80" autocomplete="name" placeholder="Your name" required aria-label="Your name"></p>
-    <p><input type="email" id="emailInput" maxlength="254" autocomplete="email" placeholder="Your email (optional)" aria-label="Your email (optional)"></p>
+    <p><input type="email" id="emailInput" maxlength="254" autocomplete="email" placeholder="Your email" required aria-label="Your email"></p>
     <p class="hint" id="emailWhy">So they can tell you when your changes are done, or ask you a question. Only they see it.</p>
     <div class="row"><button type="submit" class="primary">Start Reviewing</button></div>
   </form>
@@ -453,10 +453,11 @@
   }
   const newId = () => (crypto.randomUUID ? crypto.randomUUID() : '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, (c) => (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16)))
 
-  // --- The link: #r=<review id>&k=<secret> ---
+  // --- The link: #r=<review id>&k=<secret>, and &i=<key> on a personal link (emailed to one person) ---
   const params = new URLSearchParams(location.hash.slice(1))
   const reviewId = params.get('r') || ''
   const secret = params.get('k') || ''
+  const invite = params.get('i') || ''
 
   async function rpc(name, args) {
     const res = await fetch(`${CONFIG.api}/rest/v1/rpc/${name}`, {
@@ -503,6 +504,40 @@
   let comments = []
   let me = store.get('review-name') || ''
   let myEmail = store.get('review-email') || ''
+  let emailFromLink = false    // a personal link said who this is: the email can't be changed here
+  let named = ''               // a named link's name (their email is still asked once)
+  // Comments need a name and an email: from a personal link, or typed on a shared one.
+  const known = () => !!me && !!myEmail
+  const EMAIL = /^[^\s@<>()",;:]+@[^\s@<>()",;:]+\.[^\s@<>()",;:]{2,}$/
+  /**
+   * Tells the guide's author who's looking (and when): with the personal link's key, or the email typed. Gives back
+   * whether we know who this is now. An older cloud without review_visit just doesn't keep track.
+   */
+  async function visit(typed = false) {
+    try {
+      // On a personal link, a name kept in this browser from another review doesn't replace theirs: only one typed now.
+      const who = await rpc('review_visit', { review: reviewId, secret, invite: invite || null, visitor_email: (typed || !invite) ? (myEmail || null) : null, visitor_name: (typed || !invite) ? (me || null) : null })
+      // A named link: their name is filled in; they give their email once.
+      if (who && who.invited && who.name && !who.email && invite) {
+        me = who.name
+        store.set('review-name', me)
+        named = who.name
+        myEmail = ''   // not one kept in this browser from someone else's review
+      }
+      if (who && who.email) {
+        if (who.invited) {
+          emailFromLink = true
+          myEmail = who.email
+          store.set('review-email', myEmail)
+          if (who.name) { me = who.name; store.set('review-name', me) }
+        }
+        return true
+      }
+      return false
+    } catch {
+      return !!myEmail
+    }
+  }
   let mode = 'steps'          // 'steps' or 'video'
   let tab = 'steps'           // the side list: 'steps' or 'comments'
   let index = 0               // the step shown
@@ -569,7 +604,8 @@
     $('modeSwitch').hidden = !(hasSteps() && hasVideo())
     renderTools()
     render()
-    if (!me) askName()
+    const recognised = await visit()
+    if (!me || !recognised) askName()
     else { $('myName').textContent = me; maybeTour() }
   }
 
@@ -597,16 +633,22 @@
   function askName() {
     $('nameInput').value = me
     $('emailInput').value = myEmail
-    if (content) $('emailWhy').textContent = `So ${content.from} can tell you when your changes are done, or ask you a question. Only ${content.from} sees it.`
+    $('emailInput').readOnly = emailFromLink
+    $('emailInput').title = emailFromLink ? 'From your personal link' : ''
+    if (content) $('emailWhy').textContent = emailFromLink
+      ? `✓ Filled in from your personal link from ${content.from}. ${content.from} sees it, so they can let you know when your changes are done.`
+      : named
+        ? `This link was made for ${named} by ${content.from}. Add your email so ${content.from} can tell you when your changes are done. Only ${content.from} sees it.`
+        : `So ${content.from} can tell you when your changes are done, or ask you a question. Only ${content.from} sees it.`
     $('nameDialog').showModal()
   }
   $('nameForm').addEventListener('submit', (e) => {
     const name = $('nameInput').value.trim().slice(0, 80)
     if (!name) return
     const email = $('emailInput').value.trim().toLowerCase()
-    if (email && !/^[^\s@<>()",;:]+@[^\s@<>()",;:]+\.[^\s@<>()",;:]{2,}$/.test(email)) {
+    if (!EMAIL.test(email)) {
       e.preventDefault()
-      $('emailInput').setCustomValidity("That email address doesn't look right. Fix it, or leave it empty.")
+      $('emailInput').setCustomValidity(email ? "That email address doesn't look right." : 'Type your email address.')
       $('emailInput').reportValidity()
       return
     }
@@ -615,11 +657,12 @@
     me = name
     store.set('review-name', me)
     $('myName').textContent = me
+    void visit(true)
     if (afterName) { const then = afterName; afterName = null; setTimeout(then, 0) }
     else maybeTour()
   })
   $('emailInput').addEventListener('input', () => $('emailInput').setCustomValidity(''))
-  $('nameDialog').addEventListener('cancel', (e) => { if (!me) e.preventDefault() })
+  $('nameDialog').addEventListener('cancel', (e) => { if (!known()) e.preventDefault() })
   $('changeName').addEventListener('click', askName)
 
   // Leaving with marks or words not saved: the browser asks first.
@@ -1339,7 +1382,7 @@
   function cancelBubble() { discardMarks() }
 
   async function postBubble() {
-    if (!me) { afterName = postBubble; return askName() }
+    if (!known()) { afterName = postBubble; return askName() }
     const text = $('bubbleText').value.trim()
     if (!text) { $('bubbleState').textContent = 'Type your comment first.'; $('bubbleText').focus(); return }
     const comment = { id: newId(), parentId: null, author: me, kind: 'comment', text, target: placeTarget(), shapes: marks.map((m) => m.shape) }
@@ -1410,7 +1453,7 @@
       e.preventDefault()
       const text = box.value.trim()
       if (!text) return box.focus()
-      if (!me) { afterName = () => form.requestSubmit(); return askName() }
+      if (!known()) { afterName = () => form.requestSubmit(); return askName() }
       form.querySelector('button').disabled = true
       form.querySelector('.state').textContent = 'Sending…'
       try {
@@ -1675,7 +1718,7 @@
 
   /** Posts the comment typed below the picture (on the step, the video moment or the whole guide; no marks). */
   async function save() {
-    if (!me) { afterName = save; return askName() }
+    if (!known()) { afterName = save; return askName() }
     const text = $('text').value.trim()
     const suggesting = $('suggestOn').checked && !$('suggestRow').hidden
     const suggestion = suggesting ? $('suggestion').value.trim() : ''
@@ -1709,7 +1752,7 @@
   }
 
   async function post(comment) {
-    const saved = await rpc('add_review_comment', { review: reviewId, secret, comment: { ...comment, editKey, ...(myEmail ? { authorEmail: myEmail } : {}) } })
+    const saved = await rpc('add_review_comment', { review: reviewId, secret, comment: { ...comment, editKey, ...(myEmail ? { authorEmail: myEmail } : {}), ...(invite ? { invite } : {}) } })
     remember(comment.id)
     comments.push({ ...comment, createdAt: (saved && saved.createdAt) || new Date().toISOString() })
   }
@@ -1786,7 +1829,7 @@
   async function react(id, value) {
     const c = comments.find((x) => x.id === id)
     if (!c || mine.has(id)) return
-    if (!me) { afterName = () => react(id, value); return askName() }
+    if (!known()) { afterName = () => react(id, value); return askName() }
     const before = myThumbs[id] || 0
     const next = before === value ? 0 : value
     const old = c.reactions
@@ -1942,7 +1985,7 @@
         ev.preventDefault()
         const text = box.querySelector('textarea').value.trim()
         if (!text) return
-        if (!me) return askName()
+        if (!known()) return askName()
         const button = box.querySelector('.primary')
         button.disabled = true
         try {
@@ -2117,12 +2160,12 @@
   $('sendCancel').onclick = () => $('sendDialog').close()
   $('sentOk').onclick = () => $('sentDialog').close()
   $('sendOk').onclick = async () => {
-    if (!me) { $('sendDialog').close(); return askName() }
+    if (!known()) { $('sendDialog').close(); return askName() }
     const button = $('sendOk')
     button.disabled = true
     try {
       const id = newId()
-      await rpc('add_review_comment', { review: reviewId, secret, comment: { id, parentId: null, author: me, kind: 'done', text: '', target: { kind: 'guide' }, shapes: [], editKey, ...(myEmail ? { authorEmail: myEmail } : {}) } })
+      await rpc('add_review_comment', { review: reviewId, secret, comment: { id, parentId: null, author: me, kind: 'done', text: '', target: { kind: 'guide' }, shapes: [], editKey, ...(myEmail ? { authorEmail: myEmail } : {}), ...(invite ? { invite } : {}) } })
       remember(id)
       $('sendDialog').close()
       $('sentText').textContent = `${content.from} has your review and will see your comments as a to-do list. Thank you! You can keep adding comments if you think of more.`
